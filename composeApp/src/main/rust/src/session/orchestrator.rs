@@ -3,6 +3,7 @@ use crate::codec::decoder::OpusDecoder;
 use crate::jitter::{JitterBuffer, JitterBufferConfig};
 use crate::network::{PeerInfo as NetworkPeerInfo, QuicConnection};
 use crate::protocol::Frame;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -14,6 +15,8 @@ use crate::audio::GlobalAudioOutput;
 use rubato::{FftFixedIn, Resampler};
 use crate::jitter::Packet;
 use std::collections::HashMap;
+
+static NEXT_PEER_STREAM_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct SessionConfig {
@@ -43,6 +46,8 @@ impl Default for SessionConfig {
 struct SendTask {
     handle: JoinHandle<()>,
     stop_tx: oneshot::Sender<()>,
+    connection: Arc<QuicConnection>,
+    generation: u64,
 }
 
 struct PlaybackTask {
@@ -53,6 +58,7 @@ struct PlaybackTask {
 struct PeerStream {
     packet_tx: crossbeam_channel::Sender<Packet>,
     packet_rx: crossbeam_channel::Receiver<Packet>,
+    generation: u64,
 }
 
 pub struct GlobalSession {
@@ -120,18 +126,31 @@ impl GlobalSession {
     pub async fn add_peer(&self, peer: NetworkPeerInfo) -> Result<(), String> {
         let peer_id = peer.id.clone();
 
-        if self.send_tasks.contains_key(&peer_id) {
-            return Ok(());
-        }
-
         let connection = self.connections.get(&peer_id)
             .map(|e| e.clone())
             .ok_or_else(|| format!("No connection for peer {peer_id}"))?;
 
+        let already_bound = self.send_tasks
+            .get(&peer_id)
+            .map(|task| Arc::ptr_eq(&task.connection, &connection))
+            .unwrap_or(false);
+        if already_bound {
+            return Ok(());
+        }
+
+        if let Some((_, task)) = self.send_tasks.remove(&peer_id) {
+            let _ = task.stop_tx.send(());
+            let _ = task.handle.await;
+        }
+        self.peer_streams.remove(&peer_id);
+
+        let generation = NEXT_PEER_STREAM_GENERATION
+            .fetch_add(1, Ordering::Relaxed);
         let (packet_tx, packet_rx) = crossbeam_channel::unbounded::<Packet>();
         self.peer_streams.insert(peer_id.clone(), PeerStream {
             packet_tx,
             packet_rx,
+            generation,
         });
 
         let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
@@ -171,7 +190,12 @@ impl GlobalSession {
             }
         });
 
-        self.send_tasks.insert(peer_id.clone(), SendTask { handle, stop_tx });
+        self.send_tasks.insert(peer_id.clone(), SendTask {
+            handle,
+            stop_tx,
+            connection,
+            generation,
+        });
         let _ = self.events_tx.send(SessionEvent::PeerConnected);
         Ok(())
     }
@@ -186,6 +210,34 @@ impl GlobalSession {
         let _ = self.events_tx.send(SessionEvent::PeerDisconnected);
     }
 
+    pub async fn remove_peer_if(
+        &self,
+        peer_id: &str,
+        connection: &Arc<QuicConnection>,
+    ) {
+        let removed = self.connections.remove_if(
+            peer_id,
+            |_, current| Arc::ptr_eq(current, connection),
+        );
+        if removed.is_none() {
+            return;
+        }
+        let removed_task = self.send_tasks.remove_if(
+            peer_id,
+            |_, task| Arc::ptr_eq(&task.connection, connection),
+        );
+        if let Some((_, task)) = removed_task {
+            let generation = task.generation;
+            let _ = task.stop_tx.send(());
+            let _ = task.handle.await;
+            self.peer_streams.remove_if(
+                peer_id,
+                |_, stream| stream.generation == generation,
+            );
+            let _ = self.events_tx.send(SessionEvent::PeerDisconnected);
+        }
+    }
+
     fn spawn_playback_task(&self) {
         let events_tx = self.events_tx.clone();
         let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
@@ -198,7 +250,14 @@ impl GlobalSession {
         let jitter_max_ms = 200;
 
         let handle = tokio::spawn(async move {
-            let mut peer_buffers: HashMap<String, (JitterBuffer, crossbeam_channel::Receiver<Packet>)> = HashMap::new();
+            let mut peer_buffers: HashMap<
+                String,
+                (
+                    JitterBuffer,
+                    crossbeam_channel::Receiver<Packet>,
+                    u64,
+                ),
+            > = HashMap::new();
             let mut resampler: Option<FftFixedIn<f32>> = None;
 
             let mut interval = tokio::time::interval(Duration::from_millis(FRAME_SIZE_MS.into()));
@@ -216,17 +275,22 @@ impl GlobalSession {
 
                         for entry in peer_streams.iter() {
                             let peer_id = entry.key().clone();
-                            if !peer_buffers.contains_key(&peer_id) {
+                            let generation = entry.value().generation;
+                            let rebuild = match peer_buffers.get(&peer_id) {
+                                Some((_, _, current)) => *current != generation,
+                                None => true,
+                            };
+                            if rebuild {
                                 let rx = entry.value().packet_rx.clone();
                                 let jitter_config = JitterBufferConfig::new(jitter_max_ms, jitter_target_ms);
                                 let mut jb = JitterBuffer::new(jitter_config);
                                 jb.set_decoder(OpusDecoder::new().expect("Peer Decoder creation failed"));
 
-                                peer_buffers.insert(peer_id, (jb, rx));
+                                peer_buffers.insert(peer_id, (jb, rx, generation));
                             }
                         }
 
-                        for (_, (buffer, rx)) in peer_buffers.iter_mut() {
+                        for (_, (buffer, rx, _)) in peer_buffers.iter_mut() {
                             while let Ok(packet) = rx.try_recv() {
                                 let _ = buffer.push(packet.seq, packet.data, packet.timestamp_ms);
                             }
@@ -235,7 +299,7 @@ impl GlobalSession {
                         let mut mixed_pcm = vec![0.0f32; frames];
                         let mut active_speakers = 0;
 
-                        for (_, (buffer, _)) in peer_buffers.iter_mut() {
+                        for (_, (buffer, _, _)) in peer_buffers.iter_mut() {
                             if let Ok(pcm_chunk) = buffer.pop() {
                                 if !pcm_chunk.is_empty() && pcm_chunk.len() == frames {
                                     active_speakers += 1;

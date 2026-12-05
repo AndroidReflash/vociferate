@@ -1,12 +1,17 @@
 use crate::network::config::NetworkConfig;
 use crate::network::connection::QuicConnection;
+use crate::network::constants::{
+    REPLACED_CONNECTION_CODE,
+    REPLACED_CONNECTION_REASON,
+};
 use crate::network::crypto::CryptoManager;
 use crate::network::error::{NetworkError, Result};
+use dashmap::DashMap;
 use crate::protocol::{Capabilities, HandshakePayload};
 use quinn::Endpoint;
 use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
-use log::{error, info};
+use log::{error, info, warn};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::sync::{Mutex as AsyncMutex, OnceCell};
@@ -35,9 +40,24 @@ pub struct ConnectionManager {
     server_endpoint: AsyncMutex<Option<Endpoint>>,
     pub connections: Arc<dashmap::DashMap<String, Arc<QuicConnection>>>,
     event_tx: EventSender,
-    incoming_tx: AsyncMutex<Option<mpsc::Sender<(String, Arc<QuicConnection>, PeerInfo)>>>,
     accept_handle: AsyncMutex<Option<JoinHandle<()>>>,
     inflight_connects: dashmap::DashMap<String, Arc<AsyncMutex<()>>>,
+}
+
+fn adopt_connection(
+    connections: &DashMap<String, Arc<QuicConnection>>,
+    peer_id: &str,
+    connection: Arc<QuicConnection>,
+) {
+    let previous = connections.insert(peer_id.to_string(), connection.clone());
+    if let Some(previous) = previous {
+        if !Arc::ptr_eq(&previous, &connection) {
+            previous.connection.close(
+                REPLACED_CONNECTION_CODE.into(),
+                REPLACED_CONNECTION_REASON,
+            );
+        }
+    }
 }
 
 impl ConnectionManager {
@@ -50,7 +70,6 @@ impl ConnectionManager {
             server_endpoint: AsyncMutex::new(None),
             connections: Arc::new(dashmap::DashMap::new()),
             event_tx,
-            incoming_tx: AsyncMutex::new(None),
             accept_handle: AsyncMutex::new(None),
             inflight_connects: dashmap::DashMap::new(),
         })
@@ -66,10 +85,6 @@ impl ConnectionManager {
         let manager = Self::new(config, event_tx)?;
         let _ = CONNECTION_MANAGER.set(manager);
         Self::global()
-    }
-
-    pub async fn set_incoming_tx(&self, tx: mpsc::Sender<(String, Arc<QuicConnection>, PeerInfo)>) {
-        *self.incoming_tx.lock().await = Some(tx);
     }
 
     async fn get_or_init_client_endpoint(&self) -> Result<Endpoint> {
@@ -93,7 +108,6 @@ impl ConnectionManager {
 
         let event_tx = self.event_tx.clone();
         let config = self.config.clone();
-        let incoming_tx = self.incoming_tx.lock().await.clone();
         let connections = self.connections.clone();
 
         error!("start adress {:?}", addr);
@@ -103,7 +117,6 @@ impl ConnectionManager {
             while let Some(incoming) = endpoint_clone.accept().await {
                 let event_tx = event_tx.clone();
                 let config = config.clone();
-                let incoming_tx = incoming_tx.clone();
                 let connections = connections.clone();
 
                 tokio::spawn(async move {
@@ -133,16 +146,13 @@ impl ConnectionManager {
                             match quic.perform_handshake_server(local_payload).await {
                                 Ok(peer_payload) => {
                                     let peer_id = peer_payload.device_id.clone();
-                                    let peer_info = PeerInfo {
-                                        id: peer_id.clone(),
-                                        name: peer_payload.device_name.clone(),
-                                        addr: peer_addr,
-                                        hostname: peer_payload.device_name.clone(),
-                                        is_active_micro: peer_payload.is_active_micro.clone(),
-                                    };
 
                                     let connection = Arc::new(quic);
-                                    connections.insert(peer_id.clone(), connection.clone());
+                                    adopt_connection(
+                                        connections.as_ref(),
+                                        &peer_id,
+                                        connection.clone(),
+                                    );
 
                                     GlobalSession::global().set_connection(peer_id.clone(), connection.clone());
 
@@ -171,18 +181,22 @@ impl ConnectionManager {
                                         uniffi_peer,
                                     ));
 
-                                    if let Some(tx) = &incoming_tx {
-                                        let _ = tx.send((peer_id.clone(), connection.clone(), peer_info.clone())).await;
-                                    }
-
                                     let conn_clone = connection.clone();
                                     let peer_id_clone = peer_id.clone();
                                     let connections_clone = connections.clone();
 
                                     tokio::spawn(async move {
                                         let _closed_reason = conn_clone.connection.closed().await;
-                                        connections_clone.remove(&peer_id_clone);
-                                        GlobalSession::global().remove_peer(&peer_id_clone).await;
+                                        let removed = connections_clone.remove_if(
+                                            &peer_id_clone,
+                                            |_, current| Arc::ptr_eq(current, &conn_clone),
+                                        );
+                                        if removed.is_none() {
+                                            return;
+                                        }
+                                        GlobalSession::global()
+                                            .remove_peer_if(&peer_id_clone, &conn_clone)
+                                            .await;
                                         let _ = CONNECTION_CHANNEL.0.send(
                                             ConnectionEvent::Disconnected(peer_id_clone),
                                         );
@@ -277,7 +291,7 @@ impl ConnectionManager {
             };
 
             let connection = Arc::new(quic);
-            connections.insert(peer_id.clone(), connection.clone());
+            adopt_connection(connections.as_ref(), &peer_id, connection.clone());
 
             let uniffi_peer = UniffiPeerInfo {
                 id: peer_id.clone(),
@@ -298,8 +312,16 @@ impl ConnectionManager {
 
             tokio::spawn(async move {
                 let _closed_reason = conn_clone.connection.closed().await;
-                connections_clone.remove(&peer_id_clone);
-                GlobalSession::global().remove_peer(&peer_id_clone).await;
+                let removed = connections_clone.remove_if(
+                    &peer_id_clone,
+                    |_, current| Arc::ptr_eq(current, &conn_clone),
+                );
+                if removed.is_none() {
+                    return;
+                }
+                GlobalSession::global()
+                    .remove_peer_if(&peer_id_clone, &conn_clone)
+                    .await;
                 info!("клиент отвалился: {}", peer_id_clone);
                 let _ = event_tx_clone.send(ConnectionEvent::Disconnected(
                     uniffi_peer_clone.id.clone(),
@@ -323,6 +345,10 @@ impl ConnectionManager {
             conn.connection.close(1u32.into(), b"forced_disconnect");
             let _ = conn.connection.closed().await;
             info!("убийство отработал");
+            let event = ConnectionEvent::Disconnected(peer_id.to_string());
+            if let Err(error) = CONNECTION_CHANNEL.0.send(event) {
+                warn!("не удалось отправить Disconnected: {}", error);
+            }
         }
         Ok(())
     }

@@ -6,7 +6,7 @@ mod jitter;
 mod discovery;
 mod network;
 mod session;
-mod uniffi_exports;
+pub mod uniffi_exports;
 mod testkit;
 mod android_context;
 

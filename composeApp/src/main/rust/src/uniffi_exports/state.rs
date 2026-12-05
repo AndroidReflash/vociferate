@@ -5,7 +5,6 @@ use crate::database::database::DeviceDatabase;
 use crate::uniffi_exports::error::VoiceError;
 
 pub const SETTING_KEY_DEVICE_NAME: &str = "device_name";
-pub const INCOMING_CHANNEL_CAPACITY: usize = 16;
 const LAN_DETECTION_TARGET: &str = "8.8.8.8:53";
 
 static DEVICE_DB: Mutex<Option<Arc<DeviceDatabase>>> = Mutex::new(None);

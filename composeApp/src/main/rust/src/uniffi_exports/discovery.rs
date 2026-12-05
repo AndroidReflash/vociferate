@@ -7,7 +7,7 @@ use crate::network::{ConnectionManager, NetworkConfig};
 use crate::protocol::Capabilities;
 use crate::uniffi_exports::error::VoiceError;
 use crate::uniffi_exports::runtime::RUNTIME;
-use crate::uniffi_exports::state::{get_db, get_lan_ip, INCOMING_CHANNEL_CAPACITY, SETTING_KEY_DEVICE_NAME};
+use crate::uniffi_exports::state::{get_db, get_lan_ip, SETTING_KEY_DEVICE_NAME};
 
 #[uniffi::export(async_runtime = "tokio")]
 pub async fn start_discovery() -> Result<(), VoiceError> {
@@ -24,9 +24,6 @@ pub async fn start_discovery() -> Result<(), VoiceError> {
         let (conn_tx, _conn_rx) = mpsc::unbounded_channel();
         let manager = ConnectionManager::init(config, conn_tx)
             .map_err(|e| VoiceError::Other(e.to_string()))?;
-
-        let (incoming_tx, mut _incoming_rx) = mpsc::channel(INCOMING_CHANNEL_CAPACITY);
-        manager.set_incoming_tx(incoming_tx).await;
 
         let actual_port = manager.local_addr().await.map(|a| a.port()).unwrap_or(0);
 

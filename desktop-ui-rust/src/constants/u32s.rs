@@ -1,0 +1,2 @@
+pub const AUDIO_SAMPLE_RATE: u32 = 48000;
+pub const AUDIO_BUFFER_SIZE: u32 = 1024;

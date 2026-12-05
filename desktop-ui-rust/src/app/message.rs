@@ -1,0 +1,35 @@
+use vociferate_core::uniffi_exports::AudioDevice;
+use vociferate_core::uniffi_exports::ConnectionEvent;
+use vociferate_core::uniffi_exports::DiscoveryEvent;
+
+pub enum Message {
+    DeviceNameSubmitted(String),
+    DeviceNameSaved(Result<(), String>),
+    DiscoveryEvent(DiscoveryEvent),
+    ConnectionEvent(ConnectionEvent),
+    DiscoveryStreamEnded(String),
+    ConnectionStreamEnded(String),
+    CoreError(String),
+    CoreFlowsFinished(Result<(), String>),
+    OpenSettings,
+    CloseSettings,
+    ToggleSettingsInput,
+    ToggleSettingsOutput,
+    InputDevicesLoaded(Vec<AudioDevice>),
+    OutputDevicesLoaded(Vec<AudioDevice>),
+    ToggleListening,
+    ToggleSpeakers,
+    ListeningSet(bool),
+    SpeakersSet(bool),
+    ToggleTheme,
+    ThemePersisted(Result<(), String>),
+    SetInputDevice(AudioDevice),
+    SetOutputDevice(AudioDevice),
+    SetInputDefault,
+    SetOutputDefault,
+    InputDevicePersisted(Result<(), String>),
+    OutputDevicePersisted(Result<(), String>),
+    ConnectToPeer(String),
+    DisconnectPeer(String),
+    PeerActionFinished(Result<(), String>),
+}

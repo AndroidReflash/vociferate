@@ -14,6 +14,7 @@ static CRYPTO_INIT: OnceLock<()> = OnceLock::new();
 
 fn ensure_crypto_provider() {
     CRYPTO_INIT.get_or_init(|| {
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
 }
@@ -34,11 +35,15 @@ pub async fn start_server(addr: String) -> Result<(), VoiceError> {
             .map(|ip| ip.to_string())
             .unwrap_or_else(|| "127.0.0.1".to_string());
 
-        let config = NetworkConfig::default();
-        let (conn_tx, _conn_rx) = mpsc::unbounded_channel();
-
-        let manager = ConnectionManager::init(config, conn_tx)
-            .map_err(|e| VoiceError::Other(e.to_string()))?;
+        let manager = match ConnectionManager::global() {
+            Ok(manager) => manager,
+            Err(_) => {
+                let config = NetworkConfig::default();
+                let (conn_tx, _conn_rx) = mpsc::unbounded_channel();
+                ConnectionManager::init(config, conn_tx)
+                    .map_err(|e| VoiceError::Other(e.to_string()))?
+            }
+        };
 
         manager
             .start_listening(socket_addr)

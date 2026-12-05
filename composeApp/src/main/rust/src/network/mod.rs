@@ -1,5 +1,6 @@
 pub mod config;
 mod connection;
+mod constants;
 mod crypto;
 mod error;
 mod manager;
